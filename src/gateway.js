@@ -13,8 +13,38 @@
  * @module dsh-zhanlu-connect/gateway
  */
 
-/** 网关上模型 id 的固定前缀。 */
+/** 网关历史上使用的模型 id 前缀（兼容保留）。 */
 export const MODEL_ID_PREFIX = 'zhanlu/'
+
+/**
+ * 网关可能更换模型 id 前缀：2026-11-18 实测移动云网关目录已从 `zhanlu/*`
+ * 改为 `moma/*`（`zhanlu/*` 调用返回 403 权限不足，`moma/*` 正常 200）。
+ * 因此前缀只用来**识别**本路由模型与查容量表，线上 id 一律原样透传。
+ */
+export const MODEL_ID_PREFIXES = Object.freeze(['moma/', 'zhanlu/'])
+
+/**
+ * 去掉已知前缀，得到裸模型名（`moma/glm-5.3` → `glm-5.3`）。
+ * @param {string} id
+ * @returns {string}
+ */
+export function bareModelId(id) {
+  if (typeof id !== 'string') return ''
+  for (const prefix of MODEL_ID_PREFIXES) {
+    if (id.startsWith(prefix)) return id.slice(prefix.length)
+  }
+  return id
+}
+
+/**
+ * 判断网关返回的 id 是否属于本路由的模型目录。
+ * @param {string} id
+ * @returns {boolean}
+ */
+export function isRoutedModelId(id) {
+  if (typeof id !== 'string') return false
+  return MODEL_ID_PREFIXES.some((prefix) => id.startsWith(prefix) && id.length > prefix.length)
+}
 
 /** 已知与未知模型的默认上下文统一为 1M（1,048,576 tokens）。 */
 export const FALLBACK_CONTEXT_WINDOW = 1048576
@@ -38,11 +68,19 @@ export const FALLBACK_CONTEXT_WINDOW = 1048576
  *     「200 收下」≠「看得懂」，未经识别率验证一律维持文本声明。
  *   - 探测纪律：禁用 1×1 退化图——网关会拒收并误报「当前模型不支持图片输入」，
  *     必须用真实尺寸图片（test/assets/probe-image.png）。
+ *   - 2026-11-28 复测（work/gh-push/probe/probe-image{,2}.mjs，900×300 随机四位码）：
+ *     网关目录已换成 `moma/*`，`moma/deepseek-latest-flash` 直接答出码值（两轮
+ *     均正确），确认支持图片输入，补进本表；同轮 deepseek-v4.1-flash、glm-5.3-flash、
+ *     qwen3.6-35b-a3b 也答对——注意**首轮 32 tokens 上限会把 reasoning 模型
+ *     的 content 挤成空串**，那不是「收图失败」，判据必须是放大 max_tokens 后
+ *     重新验证，否则会把多模态模型误判成纯文本。
  */
 export const KNOWN_MODELS = Object.freeze({
   // 图片能力只为网关逐一实测答出随机码的模型声明；其余维持文本输入。
   'zhanlu/auto': { name: 'Zhanlu Auto', contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: 32768, input: ['text', 'image'] },
   'zhanlu/deepseek-v4.1-flash': { name: 'DeepSeek V4.1 Flash', contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: 65536, reasoning: true, input: ['text', 'image'] },
+  // 2026-11-28 实测：网关当前主推 id（moma/deepseek-latest-flash），图片答码正确。
+  'zhanlu/deepseek-latest-flash': { name: 'DeepSeek Latest Flash', contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: 65536, reasoning: true, input: ['text', 'image'] },
   'zhanlu/deepseek-v4-pro': { name: 'DeepSeek V4 Pro', contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: 65536, reasoning: true },
   'zhanlu/deepseek-v4-flash': { name: 'DeepSeek V4 Flash', contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: 65536, reasoning: true },
   'zhanlu/glm-5.3': { name: 'GLM-5.3', contextWindow: FALLBACK_CONTEXT_WINDOW, maxTokens: 32768, reasoning: true },
@@ -74,6 +112,8 @@ export class ZhanluGatewayError extends Error {
    * @param {number} [options.status]
    * @param {string} [options.body]
    * @param {boolean} [options.unreachable]
+   * @param {boolean} [options.upstreamDown] 网关回的 502/503/504（反代活着、上游死了）
+   * @param {number} [options.retryAfterMs] 熔断剩余冷却时间
    */
   constructor(message, options = {}) {
     super(message)
@@ -81,7 +121,26 @@ export class ZhanluGatewayError extends Error {
     this.status = options.status
     this.body = options.body
     this.unreachable = options.unreachable === true
+    this.upstreamDown = options.upstreamDown === true
+    this.retryAfterMs = options.retryAfterMs
   }
+}
+
+/** 反代自己活着、上游不可用时网关回的状态码。 */
+export const UPSTREAM_DOWN_STATUSES = Object.freeze([502, 503, 504])
+
+/**
+ * 判断是否属于「网关在、上游挂」的瞬时故障。
+ *
+ * 单列出来给重试与熔断共用：这类失败重试**有意义**（与 401/403 不同），
+ * 但也绝不能无限重试——2026-12-13 实测移动云 aigateway 整段 502，
+ * 每次 30ms 回包，无节制重试只是把界面刷成红灯。
+ *
+ * @param {number} status
+ * @returns {boolean}
+ */
+export function isUpstreamDownStatus(status) {
+  return UPSTREAM_DOWN_STATUSES.includes(status)
 }
 
 /**
@@ -161,15 +220,49 @@ export class ZhanluGatewayClient {
    * @param {number} [params.listTimeoutMs] 目录请求超时
    * @param {number} [params.probeTimeoutMs] 连通性探测超时
    * @param {number} [params.retries] 目录请求遇到网络类失败时的追加尝试次数
+   * @param {number} [params.breakerThreshold] 连续多少次 502/503 后熔断
+   * @param {number} [params.breakerCooldownMs] 熔断冷却时长
    * @param {typeof fetch} [params.fetchImpl] 注入用于测试
    */
-  constructor({ baseURL, resolveApiKey, listTimeoutMs = 30000, probeTimeoutMs = 12000, retries = 1, fetchImpl }) {
+  constructor({
+    baseURL, resolveApiKey, listTimeoutMs = 30000, probeTimeoutMs = 12000, retries = 1,
+    breakerThreshold = 3, breakerCooldownMs = 30_000, fetchImpl,
+  }) {
     this.baseURL = normalizeBaseURL(baseURL)
     this.resolveApiKey = resolveApiKey
     this.listTimeoutMs = listTimeoutMs
     this.probeTimeoutMs = probeTimeoutMs
     this.retries = Number.isInteger(retries) && retries > 0 ? retries : 0
+    this.breakerThreshold = Number.isInteger(breakerThreshold) && breakerThreshold > 0 ? breakerThreshold : 3
+    this.breakerCooldownMs = Number.isInteger(breakerCooldownMs) && breakerCooldownMs > 0 ? breakerCooldownMs : 30_000
+    /** @type {number} 连续上游故障计数（成功即清零） */
+    this.upstreamFailures = 0
+    /** @type {number} 熔断到期时间戳；0 表示未熔断 */
+    this.breakerOpenUntil = 0
     this.fetchImpl = fetchImpl ?? globalThis.fetch
+  }
+
+  /** 当前是否处于熔断冷却期。 */
+  get breakerOpen() {
+    return this.breakerOpenUntil > Date.now()
+  }
+
+  /**
+   * 记录一次上游健康状态，维护熔断器。
+   *
+   * @param {boolean} healthy
+   */
+  #recordUpstream(healthy) {
+    if (healthy) {
+      this.upstreamFailures = 0
+      this.breakerOpenUntil = 0
+      return
+    }
+    this.upstreamFailures += 1
+    if (this.upstreamFailures >= this.breakerThreshold) {
+      this.breakerOpenUntil = Date.now() + this.breakerCooldownMs
+      this.upstreamFailures = 0
+    }
   }
 
   /** 网关根地址（去掉尾斜杠）。 */
@@ -186,6 +279,13 @@ export class ZhanluGatewayClient {
    * @returns {Promise<Response>}
    */
   async #request(path, init, timeoutMs) {
+    // 熔断期内直接失败：502 每 30ms 回包，重试只会把等待时间叠成噪音。
+    if (this.breakerOpen) {
+      throw new ZhanluGatewayError(
+        `湛卢网关上游不可用（连续 ${this.breakerThreshold} 次 502/503），${Math.ceil((this.breakerOpenUntil - Date.now()) / 1000)} 秒后自动重试`,
+        { upstreamDown: true, retryAfterMs: Math.max(0, this.breakerOpenUntil - Date.now()) },
+      )
+    }
     const apiKey = await this.resolveApiKey()
     const url = `${this.baseURL}${path}`
     let response
@@ -202,6 +302,7 @@ export class ZhanluGatewayClient {
       )
     } catch (error) {
       if (isNetworkError(error)) {
+        this.#recordUpstream(false)
         throw new ZhanluGatewayError(
           `无法连接湛卢网关（${this.baseURL}）：该地址是内网服务，请确认已接入办公网或 VPN`,
           { unreachable: true },
@@ -209,6 +310,7 @@ export class ZhanluGatewayClient {
       }
       throw error
     }
+    this.#recordUpstream(!isUpstreamDownStatus(response.status))
     return response
   }
 
@@ -235,6 +337,14 @@ export class ZhanluGatewayClient {
     const response = await this.#request('/v1/models', { method: 'GET' }, timeoutMs)
     if (!response.ok) {
       const body = await safeText(response)
+      // 502/503/504 是反代的 HTML 错误页：正文没有任何诊断价值，进日志只是噪音，
+      // 而且这属于「上游挂了」而非「请求错了」，必须与 401/403 明确区分。
+      if (isUpstreamDownStatus(response.status)) {
+        throw new ZhanluGatewayError(
+          `湛卢网关上游不可用（HTTP ${response.status}，反代 ${serverOf(response) || 'nginx'} 返回）：模型目录与服务同时不可用，请稍后再试`,
+          { status: response.status, upstreamDown: true },
+        )
+      }
       throw new ZhanluGatewayError(
         `湛卢网关模型目录请求失败（HTTP ${response.status}）${summarize(body)}`,
         { status: response.status, body },
@@ -264,7 +374,10 @@ export class ZhanluGatewayClient {
         return await this.#listOnce(timeoutMs)
       } catch (error) {
         lastError = error
-        if (!(error instanceof ZhanluGatewayError) || error.unreachable !== true) throw error
+        // 网络不可达与上游 502 都值得再试一次；HTTP 4xx/凭据错误重试没有意义。
+        const retryable = error instanceof ZhanluGatewayError
+          && (error.unreachable === true || error.upstreamDown === true)
+        if (!retryable) throw error
         if (attempt < this.retries) {
           await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)))
         }
@@ -289,6 +402,8 @@ export class ZhanluGatewayClient {
           reachable: false,
           reason: error.message,
           unreachable: error.unreachable === true,
+          upstreamDown: error.upstreamDown === true,
+          status: error.status,
         }
       }
       return { reachable: false, reason: error instanceof Error ? error.message : String(error) }
@@ -305,6 +420,20 @@ export class ZhanluGatewayClient {
 async function safeText(response) {
   try {
     return await response.text()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 读 `server` 响应头（诊断用：区分 nginx 反代错误与上游业务错误）。
+ *
+ * @param {Response} response
+ * @returns {string}
+ */
+function serverOf(response) {
+  try {
+    return response.headers.get('server') ?? ''
   } catch {
     return ''
   }
@@ -347,7 +476,8 @@ export function modalitySuffix(input) {
  * @returns {{ id: string, name: string, contextWindow: number, maxTokens: number, reasoning: boolean, input: string[] }}
  */
 export function describeModel(id) {
-  const known = KNOWN_MODELS[id]
+  // 容量表按裸名对齐：网关换前缀（zhanlu/ → moma/）后元数据仍然命中。
+  const known = KNOWN_MODELS[id] ?? KNOWN_MODELS[MODEL_ID_PREFIX + bareModelId(id)]
   if (known !== undefined) {
     const input = known.input ?? ['text']
     return {
@@ -379,7 +509,7 @@ export function describeModel(id) {
  * @returns {string}
  */
 export function humanizeModelId(id) {
-  const bare = id.startsWith(MODEL_ID_PREFIX) ? id.slice(MODEL_ID_PREFIX.length) : id
+  const bare = bareModelId(id)
   const words = bare.split(/[-_]/).filter((part) => part.length > 0)
   if (words.length === 0) return id
   return words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')

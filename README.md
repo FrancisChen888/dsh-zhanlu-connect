@@ -2,13 +2,21 @@
 
 把**湛卢（Zhanlu）桌面 App** 携带的模型接入 **DeepSeek Harness** —— 复用 App 已登录的网关凭据，装完即用。**支持 macOS 与 Windows**（v0.4.0 Windows 适配）。
 
+v0.6.0（2026-12-14）补上「湛卢不在也能用」的确定性与状态可见性。实测结论：**湛卢 App 完全退出（0 进程、0 监听端口）后，插件照常工作**——快照里的 `sk-` 是长期虚拟密钥，与 App 进程是否存活无关；退出登录（App 会删 `auth_zhanlu.json`）同样不影响，插件用自己的 `$DSH_HOME/zhanlu-logins` 快照。本版把这条从「碰巧成立」变成「显式保证」：① `read()` 顺带刷新快照时加 60 秒静默期，App 侧文件缺失后不再每个 token 都 stat 一次不存在的文件；② `captureSource` 无论成功失败都更新 `sourceState`，用户点「读取当前登录」失败时状态页立刻能看到原因；③ 状态新增 `credentialSource`（`app`/`vault`）与 `appSourceError`，直接显示「当前用的是 DSH 快照，App 未登录也有效」。
+
+v0.5.0（2026-12-13）适配湛卢 App **1.8.1** 的凭据存储改版。新版落盘换了三层：① `key` 明文从 `sk-` 虚拟密钥变成**云会话令牌**（UUID，`type: "zhanlu_session"`）；② 账号资料、网关地址、云会话全部搬进第二个密文块 `metadata.profileCipher`（`zhanlu-credential-v1`，**AES-256-GCM + AAD `zhanlu-profile-v2`**）；③ 网关地址改为由云会话下发的 `gateways[]` 决定。旧版插件只会解 `key`，于是重新登录后表现为「快照不更新 / 账号信息全空 / 一直被 `credential-not-virtual-key` 挡住」。本版新增 profile 解密、session 凭据类型、按 `gateways` 选网关，并把被替换掉的 `sk-` 快照留档，网关若仍只认虚拟密钥可自动退回。同版还修掉 502 噪音：反代 502/503/504 现在被识别为「上游不可用」，带退避重试与 30 秒熔断，不再把 nginx 的 HTML 错误页灌进上下文。
+
+v0.4.5（2026-11-28）补正模型能力：网关目录已换成 `moma/*`，其中 `moma/deepseek-latest-flash` **实测支持图片输入**（900×300 随机四位码两轮答对），此前不在容量表里被保守判成「文本」，导致 DSH 里挂这个模型时图片一律进不去。现已补进容量表并声明 `input: ['text','image']`，模型选择器显示为「DeepSeek Latest Flash · 多模态」。同轮复测还确认一条判据：**推理模型在 `max_tokens` 偏小时 `content` 会整段为空**，那是额度而不是能力问题，别据此撤回图片声明。
+
+v0.4.4（2026-11-18）适配两处上游变化：① 移动云网关的模型 id 前缀由 `zhanlu/*` 改为 `moma/*`（旧前缀调用返回 403），插件改为前缀白名单识别、id 原样透传，容量表按裸名对齐；② 湛卢 App 新版把凭据挪到 `auth_zhanlu.json.accounts.<mode>`，且落盘的 `key` 是账号身份令牌（形如 `zhan…tity`，直接调网关 401 `Virtual Key expected`），插件新增新布局解析与 `mobileModelBaseUrl` 回填，并加 `sk-` 形态守卫，绝不拿身份令牌覆盖已保存的可用快照。
+
 v0.4.2 修复启动入口缺少平台选择函数导入的问题：此前组件可能显示「异常」，配置和额度接口返回 HTTP 404。新增入口启动检查，覆盖 provider 注册、四个后台路由及配置/状态响应。
 
 ## 功能
 
 - **零配置**：复用湛卢 App 已登录状态，插件自身不发起任何登录流程。
 - **macOS / Windows 双平台**（v0.4.0）：湛卢数据目录按平台候选列表自动解析，配置页可显式选择 mac/windows。详见下方「平台适配与选择（v0.4.0）」。
-- **16 个模型**：`deepseek-v4.1-flash`、`deepseek-v4-pro`、`glm-5.3`、`glm-5.2`、`kimi-k3`、`minimax-m3`、`qwen3.7-max`、`auto` 等，在 DSH 模型选择器的「湛卢」分组下出现。
+- **17 个模型**：`deepseek-latest-flash`（网关当前主推，v0.4.5 起声明多模态）、`deepseek-v4.1-flash`、`deepseek-v4-pro`、`glm-5.3`、`glm-5.2`、`kimi-k3`、`minimax-m3`、`qwen3.7-max`、`auto` 等，在 DSH 模型选择器的「湛卢」分组下出现。
 - **模型配置页**：**侧栏「插件」→ 湛卢卡片**，可勾选哪些模型出现在会话的模型选择器里，并逐个设置上下文窗口。详见下方「模型配置页」。
 - **1M 上下文**（v0.4.1）：全部内置模型与未知新模型默认使用 `1,048,576` tokens；旧目录缓存也采用新默认值，手动窗口覆盖继续优先，输出上限保持原值。
 - **流式对话**：走标准 OpenAI 兼容 SSE，与 DSH 的流式链路一致。
@@ -54,6 +62,43 @@ v0.4.2 修复启动入口缺少平台选择函数导入的问题：此前组件�
 - 缺少凭据时明确提示，不混用其他方式的密钥。模型目录按凭据身份隔离，切换时清除旧目录/额度视图，异步旧响应不覆盖新登录。
 - 未保存的模型设置需先保存再切换。仅支持这两个已核实的网关；自定义网关不再自动留档。
 - 更新后须重载插件或自行重启DSH才能启用新后台路由；不会自动重启。旧的未绑定身份目录缓存不沿用；首次启动以代码内公开预置模型供宿主同步校验（不代表认证通过、已加载数为0），随后拉取当前登录目录。已有身份绑定缓存可同步恢复。代码未预置的动态新模型在首次迁移时仍须等待目录返回。
+
+## 湛卢 App 1.8.1 适配（v0.5.0）
+
+### 落盘格式变了什么
+
+| 项 | ≤ 1.8.0（旧） | 1.8.1（新） |
+| --- | --- | --- |
+| `key` 明文 | `sk-…` 虚拟密钥 | 云会话令牌（UUID） |
+| `type` | 无 | `zhanlu_session` |
+| 账号资料 / 网关地址 | `metadata` 明文 | `metadata.profileCipher` 密文块 |
+| 网关地址来源 | `metadata.modelBaseUrl` | 云会话 `gateways[].baseUrl` |
+
+`profileCipher` 的结构与解法（`src/credential.js`）：
+
+```json
+{ "cipherVersion": "zhanlu-credential-v1", "iv": "…", "tag": "…", "data": "…" }
+```
+
+算法与前一块一致（AES-256-GCM，密钥仍是同目录 `.zhanlu-auth.key` 的 32 字节原文），
+**但必须 `setAAD('zhanlu-profile-v2')`**——漏掉 AAD 会得到
+`unable to authenticate data`，而错误的 AAD 同样会失败，不是静默降级。
+解出的 profile 是扁平字符串表，其中 `cloudSession` 仍是 JSON 字符串，再解一层得到：
+
+```json
+{ "sessionId": "<uuid>", "channel": "ecloud",
+  "cloudBaseUrl": "https://ecloud.10086.cn/api/query/zhanlu-cloud",
+  "refreshToken": "<uuid>.…", "refreshExpiresAt": 1799767016442,
+  "gateways": [{ "id": "official", "baseUrl": "https://ecloud.10086.cn/api/query/aigateway" }] }
+```
+
+### 插件做了什么
+
+1. **profile 解密**：`parseProfileCipher` + `decryptProfile`，把账号资料回填进 `metadata`，让设置页恢复姓名/组织/邮箱/电话。
+2. **凭据分类**：`classifyCredentialKind` 按 `type` 声明与实际令牌形态判定 `api` / `session`，不再用「必须 `sk-` 开头」一刀切（那正是 1.8.1 下快照永不更新的根因）。
+3. **网关选择**：`credentialBaseUrl` 优先云会话里的 `official` 网关，回落 `metadata.modelBaseUrl`；地址变化时重建 provider。
+4. **旧凭据留档**：用云会话替换 `sk-` 快照前保留 `previous`，网关若回 401/403（`Virtual Key expected`）时目录刷新当场翻牌退回 `sk-`，并在状态里标 `usingFallbackCredential`。
+5. **502 语义化**：`502/503/504` 归为 `upstreamDown`（可重试、单次退避），连续 3 次进 30 秒熔断直接失败；错误信息只带状态码与反代名，不再夹带 nginx 的 HTML 正文。
 
 ## 每日额度（v0.2.4）
 

@@ -18,8 +18,8 @@ import { readFileSync } from 'node:fs'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { resolveImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
 import { createZhanluAdapter, toModelInfos, PROVIDER_ID, PROVIDER_DISPLAY_NAME } from './adapter.js'
-import { projectZhanluIdentity, AUTH_FILENAME } from './credential.js'
-import { ZhanluGatewayClient, normalizeBaseURL, KNOWN_MODELS } from './gateway.js'
+import { credentialBaseUrl, projectZhanluIdentity, AUTH_FILENAME } from './credential.js'
+import { ZhanluGatewayClient, ZhanluGatewayError, normalizeBaseURL, KNOWN_MODELS } from './gateway.js'
 import { PreferenceStore, applyPreferences } from './preferences.js'
 import { CATALOG_FORMAT_VERSION, parseCatalog } from './models.js'
 import { normalizePlatformSelection, pickZhanluDataDir, resolvePlatform } from './platform.js'
@@ -180,9 +180,20 @@ export function apply(ctx, config) {
    * 每次解析凭据后与所选网关同步；地址变化重建provider。
    * 目录/探测每次使用URL与密钥的一次性快照，不再复用可变全局client。
    */
-  let effectiveBaseUrl = initialCredential?.metadata.modelBaseUrl ?? resolved.baseUrl ?? DEFAULT_BASE_URL
+  let effectiveBaseUrl = credentialBaseUrl(initialCredential ?? undefined)
+    ?? resolved.baseUrl
+    ?? DEFAULT_BASE_URL
   /** 生效地址的来源，供状态页展示是「凭据自带」还是「配置指定」。 */
   let baseUrlSource = initialCredential ? 'login' : resolved.baseUrl ? 'config' : 'default'
+
+  /**
+   * 是否改用备用（sk-）凭据。
+   *
+   * 1.8.1 的落盘只有云会话令牌；网关若仍只认虚拟密钥（401 Virtual Key expected），
+   * 目录刷新会当场发现并翻到这个开关，下一次请求起改用留档的 sk- 快照。
+   * 只在**真实的鉴权失败**上翻牌，502 之类的上游故障绝不触发。
+   */
+  let preferFallbackCredential = logins.preferFallback === true
 
   /** 最近一次成功加载的凭据快照（账号信息 + 网关地址），供状态端点使用。 */
   let credentialSnapshot = null
@@ -214,7 +225,20 @@ export function apply(ctx, config) {
    * @returns {Promise<{ apiKey: string, metadata: Record<string, unknown> }>}
    */
   async function loadCredential() {
-    const result = await logins.read()
+    /** @type {any} */
+    let result
+    if (preferFallbackCredential) {
+      try {
+        result = await logins.readFallback()
+      } catch {
+        // 备用凭据不可用（用户清过快照）就回到主凭据，不把状态卡死。
+        preferFallbackCredential = false
+        void logins.setPreferFallback(false)
+        result = await logins.read()
+      }
+    } else {
+      result = await logins.read()
+    }
     const nextIdentity = credentialIdentity(result)
     credentialSnapshot = result
     identitySnapshot = result.metadata
@@ -228,7 +252,7 @@ export function apply(ctx, config) {
       usingBootstrap = firstLoad && models.length === 0
       if (usingBootstrap) models = toModelInfos(Object.keys(KNOWN_MODELS))
       status = { reachable: false, reason: usingBootstrap ? '使用公开预置模型，尚未验证当前登录目录' : '登录已切换，请检测连通性或刷新目录', modelCount: usingBootstrap ? 0 : models.length }
-      const nextUrl = normalizeBaseURL(result.metadata.modelBaseUrl)
+      const nextUrl = normalizeBaseURL(credentialBaseUrl(result) ?? result.metadata.modelBaseUrl ?? '')
       if (nextUrl !== effectiveBaseUrl) rebuildTransportIfChanged(nextUrl)
       else rebuildAdapter(nextUrl)
       baseUrlSource = 'login'
@@ -285,7 +309,10 @@ export function apply(ctx, config) {
       resolveApiKey: async () => {
         const credential = await loadCredential()
         // 旧adapter若在切换后才解析鉴权，必须失败，不能把新密钥发送到旧网关。
-        if (normalizeBaseURL(credential.metadata.modelBaseUrl) !== normalizeBaseURL(baseURL)) {
+        const credentialUrl = normalizeBaseURL(
+          credentialBaseUrl(credential) ?? credential.metadata.modelBaseUrl ?? '',
+        )
+        if (credentialUrl !== normalizeBaseURL(baseURL)) {
           throw new Error('登录方式已切换，请重试本次请求')
         }
         return credential.apiKey
@@ -384,7 +411,7 @@ export function apply(ctx, config) {
             try {
               const credential = await loadCredential()
               const epoch = loginEpoch
-              const requestClient = new ZhanluGatewayClient({ baseURL: credential.metadata.modelBaseUrl,
+              const requestClient = new ZhanluGatewayClient({ baseURL: credentialBaseUrl(credential) ?? credential.metadata.modelBaseUrl,
                 resolveApiKey: async () => credential.apiKey })
               const result = await requestClient.probe()
               const latencyMs = Date.now() - started
@@ -447,6 +474,23 @@ export function apply(ctx, config) {
     if (typeof retryTimer.unref === 'function') retryTimer.unref()
   }
 
+  /**
+   * 用给定凭据拉一次模型目录。
+   *
+   * 每次都新建 client：熔断器与重试状态跟着**这一次**凭据走，换登录/换地址
+   * 后不会继承旧网关的失败计数。
+   *
+   * @param {{ apiKey: string, metadata: Record<string, unknown> }} credential
+   * @returns {Promise<string[]>}
+   */
+  function listIdsFor(credential) {
+    const client = new ZhanluGatewayClient({
+      baseURL: credentialBaseUrl(credential) ?? /** @type {string} */ (credential.metadata.modelBaseUrl),
+      resolveApiKey: async () => credential.apiKey,
+    })
+    return client.listModelIds()
+  }
+
   async function refreshCatalog() {
     const request = ++catalogRequest
     let epoch
@@ -460,14 +504,34 @@ export function apply(ctx, config) {
         invalidate(); return
       }
       // URL和密钥绑定一次快照；异步请求不再引用可能被切换的全局client。
-      const requestClient = new ZhanluGatewayClient({ baseURL: credential.metadata.modelBaseUrl,
-        resolveApiKey: async () => credential.apiKey })
-      const ids = await requestClient.listModelIds()
+      let current = credential
+      let ids
+      try {
+        ids = await listIdsFor(current)
+      } catch (error) {
+        // 401/403 是「令牌种类不对」而非网关故障：1.8.1 落盘只有云会话令牌，
+        // 网关若仍只认虚拟密钥，就退回留档的 sk- 快照再试一次。
+        const authFailed = error instanceof ZhanluGatewayError
+          && (error.status === 401 || error.status === 403)
+        if (!authFailed || preferFallbackCredential) throw error
+        preferFallbackCredential = true
+        // 结论落盘：下次启动直接走留档 sk-，不再重复吃一次 401。
+        await logins.setPreferFallback(true)
+        ctx.logger.warn('dsh-zhanlu-connect: 云会话令牌被网关拒绝，改用留档的 sk- 凭据重试')
+        current = await loadCredential()
+        ids = await listIdsFor(current)
+      }
       if (epoch !== loginEpoch || request !== catalogRequest) return
       const infos = toModelInfos(ids)
       models = infos
       usingBootstrap = false
-      status = { reachable: true, reason: infos.length ? '' : '网关未返回任何 zhanlu/ 模型', modelCount: infos.length }
+      status = {
+        reachable: true,
+        reason: infos.length ? '' : '网关未返回任何 moma/ 或 zhanlu/ 模型',
+        modelCount: infos.length,
+        credentialType: current.type,
+        usingFallbackCredential: preferFallbackCredential,
+      }
       clearRetry()
       invalidate()
       await writeCatalogCache(infos, identity)
@@ -475,7 +539,10 @@ export function apply(ctx, config) {
       if (request !== catalogRequest || (epoch !== undefined && epoch !== loginEpoch)) return
       // 只保留当前身份缓存，不回落旧登录的全局目录，也不透传上游响应正文。
       status = { reachable: false, reason: usingBootstrap ? '当前登录目录刷新失败；仅显示公开预置模型，尚未验证可用性' : '当前登录目录刷新失败，请检查网络或重新登录', modelCount: usingBootstrap ? 0 : models.length,
-        unreachable: error?.unreachable === true }
+        unreachable: error?.unreachable === true,
+        upstreamDown: error?.upstreamDown === true,
+        credentialType: credentialSnapshot?.type,
+        usingFallbackCredential: preferFallbackCredential }
       ctx.logger.warn('dsh-zhanlu-connect: 当前登录目录刷新失败')
       // 只有网络类失败才值得 60 秒后再试；凭据/HTTP 错误重试无意义。
       if (error?.unreachable === true) scheduleRetry()
@@ -534,6 +601,26 @@ export function apply(ctx, config) {
       dataDir: dirProbe.dataDir,
       dataDirCandidates: dirProbe.candidates,
       ...status,
+      /**
+       * 当前凭据种类：`api`＝sk- 虚拟密钥（≤1.8.0），`session`＝云会话令牌（1.8.1+）。
+       * UI 据此解释「为什么落盘里没有 sk-」。
+       */
+      credentialType: credentialSnapshot?.type ?? status.credentialType,
+      /** 云会话的刷新票据过期时间（毫秒时间戳）；仅 session 形态有值。 */
+      sessionExpiresAt: credentialSnapshot?.cloudSession?.refreshExpiresAt,
+      /** 是否已退回到留档的 sk- 快照（网关拒绝云会话令牌时会发生）。 */
+      usingFallbackCredential: preferFallbackCredential,
+      /**
+       * 凭据来源：`app`＝刚从湛卢读到并刷新快照；`vault`＝湛卢读不到（App
+       * 退出登录或未运行），使用 DSH 自己保存的快照。
+       *
+       * 关键结论：`vault` **不影响网关调用**——快照里的 sk- 是长期虚拟密钥，
+       * 与湛卢进程是否存在无关（2026-12-14 实测：App 完全退出后目录与流式
+       * 对话仍 200）。
+       */
+      credentialSource: logins.status().source.ok === false ? 'vault' : 'app',
+      /** 湛卢 App 侧凭据读取失败的原因；`credentialSource=vault` 时才有值。 */
+      appSourceError: logins.status().source.code,
       /** 账号信息：凭据 metadata 优先，identity 兜底，缺字段时为 undefined。 */
       account: {
         userName: pick('userName'),

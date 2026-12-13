@@ -78,3 +78,73 @@ test('summarize: 响应体压成一行短摘要', () => {
   assert.equal(summarize(''), '')
   assert.equal(summarize('line1\nline2  x'.repeat(50)).length <= 210, true)
 })
+
+// ---- 2026-12-13 实测：移动云 aigateway 整段 502（nginx 反代活着、上游死了） ----
+
+const BAD_GATEWAY_HTML = '<html> <head><title>502 Bad Gateway</title></head> <body><center><h1>502 Bad Gateway</h1></center><hr><center>nginx/1.26.3</center></body> </html>'
+
+test('目录请求: 502 按上游故障重试一次，且错误信息不夹带 HTML', async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response(BAD_GATEWAY_HTML, { status: 502, headers: { server: 'nginx/1.26.3' } })
+  }
+  const client = new ZhanluGatewayClient({
+    baseURL: 'https://ecloud.example/api/query/aigateway',
+    resolveApiKey: async () => 'sk-test',
+    retries: 1,
+    breakerThreshold: 99,
+    fetchImpl,
+  })
+  await assert.rejects(
+    () => client.listModelIds(),
+    (error) => error.upstreamDown === true
+      && error.status === 502
+      && !error.message.includes('<html>')
+      && error.message.includes('nginx'),
+  )
+  assert.equal(calls, 2, '502 属于可重试故障，应追加一次尝试')
+})
+
+test('熔断: 连续上游故障后冷却期内直接失败，不再发请求', async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response('', { status: 503 })
+  }
+  const client = new ZhanluGatewayClient({
+    baseURL: 'https://ecloud.example/api/query/aigateway',
+    resolveApiKey: async () => 'sk-test',
+    retries: 0,
+    breakerThreshold: 3,
+    breakerCooldownMs: 60_000,
+    fetchImpl,
+  })
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(() => client.listModelIds(), (error) => error.upstreamDown === true)
+  }
+  assert.equal(calls, 3)
+  assert.equal(client.breakerOpen, true)
+  await assert.rejects(
+    () => client.listModelIds(),
+    (error) => error.upstreamDown === true && error.retryAfterMs > 0 && error.message.includes('上游不可用'),
+  )
+  assert.equal(calls, 3, '熔断期内不能再打网关')
+})
+
+test('401 属于凭据错误：不重试、不触发熔断', async () => {
+  let calls = 0
+  const fetchImpl = async () => {
+    calls += 1
+    return new Response(JSON.stringify({ error: { message: 'Virtual Key expected' } }), { status: 401 })
+  }
+  const client = new ZhanluGatewayClient({
+    baseURL: 'https://ecloud.example/api/query/aigateway',
+    resolveApiKey: async () => 'session-token',
+    retries: 2,
+    fetchImpl,
+  })
+  await assert.rejects(() => client.listModelIds(), (error) => error.status === 401 && error.upstreamDown !== true)
+  assert.equal(calls, 1, '凭据类错误重试没有意义')
+  assert.equal(client.breakerOpen, false)
+})

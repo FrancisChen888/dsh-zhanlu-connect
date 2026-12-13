@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { SyntheticModule, SourceTextModule } from 'node:vm'
 import { toModelInfos } from '../src/models.js'
+import { KNOWN_MODELS } from '../src/gateway.js'
 import { LoginStore, credentialIdentity } from '../src/login-store.js'
 
 const home = process.env.ZHANLU_TEST_HOME
@@ -49,7 +50,8 @@ const ctx = {
 }
 try {
   module.namespace.apply(ctx, { disableNetwork: true, dataDir: `${home}/missing-app`, platform: 'auto' })
-  assert.equal(adapter.listModels().length, 16)
+  // 目录条数以容量表为准，避免每加一个模型就改断言（原先是硬编码 16）
+  assert.equal(adapter.listModels().length, Object.keys(KNOWN_MODELS).length)
   assert.ok(adapter.listModels().every((model) => model.contextWindow === 1048576))
   for (const name of ['config', 'quota', 'status', 'login']) {
     assert.ok(routes.has(`/plugins/dsh-zhanlu-connect/${name}`), `${name} must be registered at startup`)

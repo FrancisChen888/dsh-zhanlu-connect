@@ -8,7 +8,7 @@
  * @module dsh-zhanlu-connect/models
  */
 
-import { MODEL_ID_PREFIX, describeModel } from './gateway.js'
+import { describeModel, isRoutedModelId } from './gateway.js'
 
 /**
  * 把网关返回的原始模型 id 列表转成插件使用的模型描述。
@@ -23,9 +23,9 @@ export function toModelInfos(ids) {
   const seen = new Set()
   const out = []
   for (const id of ids) {
-    if (typeof id !== 'string' || !id.startsWith(MODEL_ID_PREFIX)) continue
-    // 只有前缀本身（`zhanlu/`）不是合法模型，丢掉。
-    if (id.length <= MODEL_ID_PREFIX.length) continue
+    // 前缀白名单见 gateway.js 的 MODEL_ID_PREFIXES：网关可能换前缀，
+    // 这里只做「是否属于本路由」的判断，id 原样透传给网关。
+    if (!isRoutedModelId(id)) continue
     if (seen.has(id)) continue
     seen.add(id)
     out.push(describeModel(id))

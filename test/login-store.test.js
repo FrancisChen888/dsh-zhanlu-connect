@@ -113,3 +113,126 @@ test('select: 离线切换到已保存登录', async () => {
   assert.equal(credential.apiKey, 'sk-ecloud-test')
   assert.equal(store.status().active, 'ecloud')
 })
+
+// ---- 湛卢 App 1.8.1：落盘只有云会话令牌，旧 sk- 快照必须留档 ----
+
+test('captureSource: 接受云会话令牌，并把旧 sk- 凭据留作备用', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zhanlu-vault-session-'))
+  const store = new LoginStore({ directory: root })
+  store.loadSource = async () => ({
+    apiKey: 'sk-legacy-123',
+    type: 'api',
+    metadata: { modelBaseUrl: LOGIN_MODES.ecloud.baseUrl, userName: 'tester' },
+  })
+  await store.capture()
+
+  const sessionId = '8dbd78dd-e179-4883-bb0d-1bdeed43f5ff'
+  store.loadSource = async () => ({
+    apiKey: sessionId,
+    type: 'session',
+    metadata: { modelBaseUrl: LOGIN_MODES.ecloud.baseUrl, userName: 'tester' },
+    cloudSession: {
+      sessionId,
+      channel: 'ecloud',
+      gateways: [{ id: 'official', baseUrl: LOGIN_MODES.ecloud.baseUrl }],
+    },
+  })
+  await store.capture()
+
+  const primary = await store.read()
+  assert.equal(primary.type, 'session')
+  assert.equal(primary.apiKey, sessionId)
+  assert.equal(primary.baseUrl, LOGIN_MODES.ecloud.baseUrl)
+
+  const fallback = await store.readFallback()
+  assert.equal(fallback.type, 'api')
+  assert.equal(fallback.apiKey, 'sk-legacy-123', '旧 sk- 凭据必须能原样退回')
+
+  // 网关回 401 后 index 会置 preferFallback：此后 read() 直接给留档 sk-，
+  // 不必每次调用方各自判断。
+  await store.setPreferFallback(true)
+  const effective = await store.read()
+  assert.equal(effective.type, 'api')
+  assert.equal(effective.apiKey, 'sk-legacy-123')
+})
+
+test('captureSource: 既非 sk- 也非云会话令牌时拒绝覆盖', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zhanlu-vault-bad-'))
+  const store = new LoginStore({ directory: root })
+  store.loadSource = async () => ({ apiKey: 'zhanlu-identity-token', metadata: {} })
+  await assert.rejects(() => store.capture(), (error) => error.code === 'credential-unusable')
+})
+
+test('preferFallback: 结论落盘，令牌轮换后自动清除', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zhanlu-vault-pref-'))
+  const sessionId = '8dbd78dd-e179-4883-bb0d-1bdeed43f5ff'
+  const store = new LoginStore({ directory: root })
+  store.loadSource = async () => ({
+    apiKey: sessionId,
+    type: 'session',
+    metadata: { modelBaseUrl: LOGIN_MODES.ecloud.baseUrl },
+  })
+  await store.capture()
+  assert.equal(store.preferFallback, false)
+
+  await store.setPreferFallback(true)
+  assert.equal(store.preferFallback, true)
+
+  // 重新打开（模拟 DSH 重启）应保持结论。
+  const reopened = new LoginStore({ directory: root })
+  await reopened.init()
+  assert.equal(reopened.preferFallback, true, '退让结论必须跨重启保留')
+
+  // 湛卢重新登录（令牌变了）后，结论应清除，允许再试云会话令牌。
+  const rotated = '11111111-2222-3333-4444-555555555555'
+  reopened.loadSource = async () => ({
+    apiKey: rotated,
+    type: 'session',
+    metadata: { modelBaseUrl: LOGIN_MODES.ecloud.baseUrl },
+  })
+  await reopened.capture()
+  assert.equal(reopened.preferFallback, false)
+})
+
+test('静默期：App 侧读不到时 60 秒内不再读盘，但仍返回已保存快照', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zhanlu-vault-throttle-'))
+  const store = new LoginStore({ directory: root })
+  store.loadSource = async () => ECLOUD_CREDENTIAL()
+  await store.capture()
+
+  let calls = 0
+  store.loadSource = async () => {
+    calls += 1
+    const error = new Error('未找到湛卢凭据文件')
+    error.code = 'no-auth-file'
+    throw error
+  }
+
+  const first = await store.read()
+  assert.equal(first.apiKey, 'sk-ecloud-test', '读不到 App 也要能给出快照')
+  assert.equal(calls, 1)
+  await store.read()
+  await store.read()
+  assert.equal(calls, 1, '静默期内不再触碰 App 的文件')
+  assert.equal(store.status().source.ok, false)
+  assert.equal(store.status().source.code, 'no-auth-file')
+
+  // 静默期到期后应重试；成功后状态回到 ok。
+  store.sourceRetryMs = 0
+  store.loadSource = async () => { calls += 1; return ECLOUD_CREDENTIAL() }
+  await store.read()
+  assert.equal(store.status().source.ok, true)
+  assert.equal(calls, 2)
+})
+
+test('capture() 不受静默期影响：用户点「读取当前登录」必须真的读', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'zhanlu-vault-force-'))
+  const store = new LoginStore({ directory: root })
+  store.loadSource = async () => ECLOUD_CREDENTIAL()
+  await store.capture()
+  store.loadSource = async () => { const e = new Error('没了'); e.code = 'no-auth-file'; throw e }
+  await assert.rejects(() => store.capture(), (error) => error.code === 'no-auth-file')
+  assert.equal(store.status().source.ok, false)
+  // capture 不走静默期：再点一次仍然真的读、仍然报错。
+  await assert.rejects(() => store.capture(), (error) => error.code === 'no-auth-file')
+})

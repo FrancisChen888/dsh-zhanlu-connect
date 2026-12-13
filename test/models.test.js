@@ -13,6 +13,24 @@ test('内置目录与网关动态新模型统一使用 1M，保留原输出上�
   }
 })
 
+test('网关换前缀（moma/）后目录仍被识别，容量按裸名命中', () => {
+  const models = toModelInfos(['moma/glm-5.3', 'moma/deepseek-v4-flash', 'other/whatever', 'moma/'])
+  assert.deepEqual(models.map((m) => m.id), ['moma/deepseek-v4-flash', 'moma/glm-5.3'])
+  const flash = models.find((m) => m.id === 'moma/deepseek-v4-flash')
+  assert.equal(flash.maxTokens, 65536, '换成 moma/ 前缀仍命中容量表')
+  assert.equal(flash.reasoning, true)
+  assert.equal(models.find((m) => m.id === 'moma/glm-5.3').input.length, 1)
+})
+
+test('moma/deepseek-latest-flash 声明多模态（2026-11-28 图片答码实测通过）', () => {
+  const [model] = toModelInfos(['moma/deepseek-latest-flash'])
+  assert.deepEqual(model.input, ['text', 'image'])
+  assert.match(model.name, /多模态/)
+  assert.equal(model.contextWindow, 1048576)
+  assert.equal(model.maxTokens, 65536)
+  assert.equal(model.reasoning, true)
+})
+
 test('旧目录缓存启动时立即采用 1M，保留缓存目录与输出上限', () => {
   const cached = ['zhanlu/deepseek-v4-pro', 'zhanlu/new-model'].map((id) => ({
     ...describeModel(id),
