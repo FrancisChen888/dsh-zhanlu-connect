@@ -61,11 +61,27 @@ const INERT_AUTH = {
   },
 }
 
-/** 图片预算：与 WorkBuddy 路由一致，保留 pi-ai 的默认量级。 */
+/**
+ * 图片预算：与 WorkBuddy 路由一致，保留 pi-ai 的默认量级。
+ *
+ * 0.3.0 的 `dsh-llm-pi-ai` 把单图硬上限改成按
+ * `maxRequestImageBytes / requestImageBudgetCount` 分摊后再与
+ * `maxImageBytes`、目录上限取最小；这个 profile 是手工装配的，不经过
+ * 插件自己的配置解析器，缺 `requestImageBudgetCount` 时除法得到 NaN，
+ * 任何带图的请求都会以 `INVALID_ATTACHMENT_REF`（“Image request
+ * maxImageBytes must be a positive integer.”）失败。
+ *
+ * 因此同时给出 0.2.x 与 0.3.x 两套字段：0.2.x 的 `imageRequestTarget`
+ * 直接用 `requestImageMaxBytes`，0.3.x 用分摊后的预算。
+ */
 const REQUEST_IMAGE_BUDGETS = Object.freeze({
   maxRequestImageBytes: 20971520,
+  requestImageBudgetCount: 20,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
   requestImagePixelBudget: 4194304,
   requestImageMaxBytes: 1048576,
+  maxImageBytes: 1048576,
 })
 
 /** 流式空闲超时；内网网关首 token 可能偏慢，给足余量。 */

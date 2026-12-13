@@ -2,6 +2,8 @@
 
 把**湛卢（Zhanlu）桌面 App** 携带的模型接入 **DeepSeek Harness** —— 复用 App 已登录的网关凭据，装完即用。**支持 macOS 与 Windows**（v0.4.0 Windows 适配）。
 
+v0.6.1（2026-12-14）适配 DSH **0.3.0-rc.1** 的图片预算：`dsh-llm-pi-ai` 把单图硬上限改为按 `maxRequestImageBytes / requestImageBudgetCount` 分摊，且只在它自己的配置解析器里补默认值；本插件手工装配 provider profile，缺 `requestImageBudgetCount` 时除法得到 `NaN`，上下文里只要出现图片（浏览器截图、CUA 截图、附件）就整轮失败并报 `INVALID_ATTACHMENT_REF: Image request maxImageBytes must be a positive integer.`，点「继续」也会在同一张图上复现。本版在 `REQUEST_IMAGE_BUDGETS` 里补齐 0.3 解析后的字段（`requestImageBudgetCount`、`maxRequestImages`、`imageOffloadCountQuantum`、`maxImageBytes`），同时保留 0.2.x 用的 `requestImageMaxBytes`，两个宿主版本都能工作。修复后单图上限为 768 KiB（`20 MiB / 20` 分摊，再与 1 MiB 取小）。
+
 v0.6.0（2026-12-14）补上「湛卢不在也能用」的确定性与状态可见性。实测结论：**湛卢 App 完全退出（0 进程、0 监听端口）后，插件照常工作**——快照里的 `sk-` 是长期虚拟密钥，与 App 进程是否存活无关；退出登录（App 会删 `auth_zhanlu.json`）同样不影响，插件用自己的 `$DSH_HOME/zhanlu-logins` 快照。本版把这条从「碰巧成立」变成「显式保证」：① `read()` 顺带刷新快照时加 60 秒静默期，App 侧文件缺失后不再每个 token 都 stat 一次不存在的文件；② `captureSource` 无论成功失败都更新 `sourceState`，用户点「读取当前登录」失败时状态页立刻能看到原因；③ 状态新增 `credentialSource`（`app`/`vault`）与 `appSourceError`，直接显示「当前用的是 DSH 快照，App 未登录也有效」。
 
 v0.5.0（2026-12-13）适配湛卢 App **1.8.1** 的凭据存储改版。新版落盘换了三层：① `key` 明文从 `sk-` 虚拟密钥变成**云会话令牌**（UUID，`type: "zhanlu_session"`）；② 账号资料、网关地址、云会话全部搬进第二个密文块 `metadata.profileCipher`（`zhanlu-credential-v1`，**AES-256-GCM + AAD `zhanlu-profile-v2`**）；③ 网关地址改为由云会话下发的 `gateways[]` 决定。旧版插件只会解 `key`，于是重新登录后表现为「快照不更新 / 账号信息全空 / 一直被 `credential-not-virtual-key` 挡住」。本版新增 profile 解密、session 凭据类型、按 `gateways` 选网关，并把被替换掉的 `sk-` 快照留档，网关若仍只认虚拟密钥可自动退回。同版还修掉 502 噪音：反代 502/503/504 现在被识别为「上游不可用」，带退避重试与 30 秒熔断，不再把 nginx 的 HTML 错误页灌进上下文。
